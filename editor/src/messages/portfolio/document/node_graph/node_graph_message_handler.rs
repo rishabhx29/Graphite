@@ -3317,7 +3317,8 @@ impl NodeGraphMessageHandler {
 				.iter()
 				.any(|export| matches!(export, NodeInput::Node { node_id: export_node_id, .. } if *export_node_id == node_id));
 			let has_outputs = network_interface.number_of_outputs(&node_id, breadcrumb_network_path) > 0;
-			if selection_is_not_already_the_output && no_other_selections && has_outputs && !read_only {
+			let output_can_preview = network_interface.can_preview_node(&node_id, breadcrumb_network_path);
+			if selection_is_not_already_the_output && no_other_selections && has_outputs && output_can_preview && !read_only {
 				let button = TextButton::new("Preview")
 					.icon("FrameAll")
 					.tooltip_label("Preview")
@@ -3599,25 +3600,46 @@ impl NodeGraphMessageHandler {
 	pub(crate) fn node_graph_errors(&self, network_interface: &NodeNetworkInterface, breadcrumb_network_path: &[NodeId]) -> Vec<(NodeId, String)> {
 		let depth = breadcrumb_network_path.len();
 		let inside = |path: &[NodeId]| path.starts_with(breadcrumb_network_path) && path.len() > depth;
+		let live_nodes: HashSet<_> = network_interface
+			.nested_network(breadcrumb_network_path)
+			.map(|network| network.nodes.keys().copied().collect())
+			.unwrap_or_default();
 		let graph_errors: Vec<_> = network_interface
 			.resolved_types
 			.node_graph_errors
 			.iter()
-			.filter(|error| inside(&error.node_path))
+			.filter(|error| inside(&error.node_path) && live_nodes.contains(&error.node_path[depth]))
 			.map(|error| match error.node_path.len() == depth + 1 {
 				true => (error.node_path[depth], format!("{:?}", error.error)),
 				false => (error.node_path[depth], "Node graph type error within this node".to_string()),
 			})
 			.collect();
+		let unmapped_compile_error = network_interface
+			.resolved_types
+			.node_graph_errors
+			.iter()
+			.find(|error| !inside(&error.node_path) || error.node_path.get(depth).is_none_or(|node_id| !live_nodes.contains(node_id)));
+		let fallback_node = unmapped_compile_error.and_then(|_| {
+			network_interface
+				.previewing(breadcrumb_network_path)
+				.previewed()
+				.map(|previewed| previewed.node_id)
+				.or_else(|| match network_interface.upstream_output_connector(&InputConnector::Export(0), breadcrumb_network_path) {
+					Some(OutputConnector::Node { node_id, .. }) => Some(node_id),
+					_ => None,
+				})
+		});
 		// Evaluation errors come from the last graph that compiled, so a type error hides them
-		let mut errors: Vec<_> = match graph_errors.is_empty() {
-			true => self
-				.evaluation_errors
+		let mut errors: Vec<_> = if !graph_errors.is_empty() {
+			graph_errors
+		} else if let (Some(node_id), Some(error)) = (fallback_node, unmapped_compile_error) {
+			vec![(node_id, format!("{:?}", error.error))]
+		} else {
+			self.evaluation_errors
 				.iter()
 				.filter(|error| inside(&error.node_path))
 				.map(|error| (error.node_path[depth], error.message.clone()))
-				.collect(),
-			false => graph_errors,
+				.collect()
 		};
 		let warnings = network_interface
 			.resolved_types

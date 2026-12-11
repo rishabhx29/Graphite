@@ -386,6 +386,27 @@ impl NodeNetworkInterface {
 		}
 	}
 
+	/// Whether this node's primary output can feed the current network's export, so Previewing it would still compile.
+	pub fn can_preview_node(&self, node_id: &NodeId, network_path: &[NodeId]) -> bool {
+		let output_types = self.potential_output_types(&OutputConnector::primary_output(*node_id), network_path);
+		if output_types.is_empty() {
+			return true;
+		}
+
+		match network_path.split_last() {
+			// The document export is wrapped in the render node, which only accepts artwork types
+			None => {
+				let accepted = self.complete_valid_input_types(&InputConnector::Export(0), network_path);
+				let conversions = input_conversions(&graphene_std::render_node::render_intermediate::IDENTIFIER).first().copied().flatten();
+				output_types.iter().any(|source| accepted.iter().any(|destination| type_feeds_input(source, destination, conversions)))
+			}
+			Some(_) => {
+				let accepts = self.type_acceptor(&InputConnector::Export(0), network_path);
+				output_types.iter().any(|source| accepts(source))
+			}
+		}
+	}
+
 	/// Whether a wire of `source_type` can feed the input given the node's other inputs, directly or through what the compiler converts and promotes.
 	pub fn input_accepts_type(&self, input_connector: &InputConnector, source_type: &Type, network_path: &[NodeId]) -> bool {
 		let InputConnector::Node { node_id, input_index } = input_connector else {
@@ -856,6 +877,50 @@ mod tests {
 		assert!(
 			!network_interface.input_accepts_type(&passed_through, &item!(f64), &[]),
 			"the input should reject a number, which the Fill fed by Merge's output can't take"
+		);
+	}
+
+	#[tokio::test]
+	async fn preview_is_offered_only_for_types_the_canvas_can_render() {
+		use crate::messages::portfolio::document::node_graph::document_node_definitions::DefinitionIdentifier;
+		use crate::test_utils::test_prelude::*;
+
+		let mut editor = EditorTestUtils::create();
+		editor.new_document().await;
+		let rectangle = editor
+			.create_node_by_name(DefinitionIdentifier::ProtoNode(graphene_std::vector::generator_nodes::rectangle::IDENTIFIER))
+			.await;
+		let bool_value = editor
+			.create_node_by_name(DefinitionIdentifier::ProtoNode(graphene_std::math_nodes::bool_value::IDENTIFIER))
+			.await;
+
+		let network_interface = &editor.active_document().network_interface;
+		assert!(network_interface.can_preview_node(&rectangle, &[]), "a rectangle is artwork the canvas can render");
+		assert!(!network_interface.can_preview_node(&bool_value, &[]), "a bool is not a type the canvas can render");
+	}
+
+	#[tokio::test]
+	async fn previewing_a_bool_value_shows_the_compile_error_on_that_node() {
+		use crate::messages::portfolio::document::node_graph::document_node_definitions::DefinitionIdentifier;
+		use crate::test_utils::test_prelude::*;
+
+		let mut editor = EditorTestUtils::create();
+		editor.new_document().await;
+		let bool_value = editor
+			.create_node_by_name(DefinitionIdentifier::ProtoNode(graphene_std::math_nodes::bool_value::IDENTIFIER))
+			.await;
+
+		editor.dispatch(NodeGraphMessage::TogglePreview { node_id: bool_value });
+		assert!(
+			editor.eval_graph_until_finished().await.is_err(),
+			"previewing a bool should fail to render"
+		);
+
+		let document = editor.active_document();
+		let errors = document.node_graph_handler.node_graph_errors(&document.network_interface, &[]);
+		assert!(
+			errors.iter().any(|(node_id, _)| *node_id == bool_value),
+			"the compile error should be shown on the previewed node, not hidden. errors: {errors:?}"
 		);
 	}
 }

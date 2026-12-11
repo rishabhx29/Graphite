@@ -28,6 +28,8 @@ pub fn wrap_network_with_render_node_in_scope(mut network: NodeNetwork, editor_a
 		inputs: vec![NodeInput::node(NodeId(0), 0)],
 		implementation: DocumentNodeImplementation::Network(NodeNetwork {
 			exports: vec![NodeInput::node(NodeId(5), 0)],
+			// Skip wrapping IDs in proto-node paths so a type error here is not attributed to a document node that happens to share 0..=5
+			generated: true,
 			nodes: [
 				DocumentNode {
 					call_argument: concrete!(Context),
